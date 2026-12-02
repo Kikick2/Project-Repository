@@ -36,7 +36,7 @@ class Round:
         self.cards = [None] * 4
         self.last_open = None
         self.next_seat = 0
-        self.next_deal = now + 2
+        self.next_deal = now + 1.5
         self.deadline = now + 60
         self.score = 0
 
@@ -44,7 +44,7 @@ class Round:
         self.last_open = now
         self.cards[self.next_seat] = (random.randrange(len(COLORS)), random.randint(1, 5))
         self.next_seat = (self.next_seat + 1) % 4
-        self.next_deal = now + 2
+        self.next_deal = now + 1.5
 
     def ring(self, now):
         totals = Counter()
@@ -59,7 +59,7 @@ class Round:
                 grade, points = "PERFECT", 5
             elif elapsed <= 1:
                 grade, points = "GREAT", 3
-            elif elapsed <= 2:
+            elif elapsed <= 1.5:
                 grade, points = "GOOD", 1
             else:
                 return "다음 카드를 기다리세요.", ""
@@ -78,9 +78,11 @@ DISCOVERY_QUERY = b"TURTLE-HALLI:RANKING:1?"
 DISCOVERY_PREFIX = b"TURTLE-HALLI:RANKING:1 "
 
 
-def announce_server(http_port):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+def announce_server(http_port, sock=None):
+    if sock is None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("", DISCOVERY_PORT))
+    with sock:
         while True:
             packet, client = sock.recvfrom(256)
             if packet == DISCOVERY_QUERY:
@@ -120,6 +122,8 @@ def leaderboard_server(port, path=SHARED_DB):
         db.execute("CREATE TABLE IF NOT EXISTS entries "
                    "(game TEXT UNIQUE, initials TEXT NOT NULL, score INTEGER NOT NULL)")
 
+        db.execute("DELETE FROM entries WHERE initials = 'YHLDD'")
+
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, data):
             body = json.dumps(data).encode()
@@ -147,7 +151,8 @@ def leaderboard_server(port, path=SHARED_DB):
                 data = json.loads(self.rfile.read(size))
                 game = str(uuid.UUID(data["game"]))
                 name, points = data["initials"], data["score"]
-                if not isinstance(name, str) or not re.fullmatch("[A-Z]{5}", name):
+                pattern = "[A-Z]{5}" if data.get("legacy_pending") is True else "[A-Z]{3}"
+                if not isinstance(name, str) or not re.fullmatch(pattern, name) or name == "YHLDD":
                     raise ValueError
                 if type(points) is not int or not 0 <= points <= 2147483647:
                     raise ValueError
@@ -173,7 +178,10 @@ def sync_scores(url):
     with sqlite3.connect(DB) as db:
         db.execute("CREATE TABLE IF NOT EXISTS pending (game TEXT PRIMARY KEY, initials TEXT, score INTEGER)")
         for game, name, score in db.execute("SELECT * FROM pending").fetchall():
-            reply = request_scores(url, {"game": game, "initials": name, "score": score})
+            payload = {"game": game, "initials": name, "score": score}
+            if len(name) == 5:
+                payload["legacy_pending"] = True
+            reply = request_scores(url, payload)
             if reply.get("saved") is not True:
                 raise ValueError("등록 확인 실패")
             db.execute("DELETE FROM pending WHERE game=?", (game,))
@@ -193,8 +201,19 @@ def save_score(initials, score, path=DB):
                           "ORDER BY score DESC,id ASC LIMIT 5").fetchall()
 
 
+def clean_local_records():
+    if DB.exists():
+        with sqlite3.connect(DB) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "scores" in tables:
+                db.execute("DELETE FROM scores WHERE initials = 'YHLDD'")
+            if "pending" in tables:
+                db.execute("DELETE FROM pending WHERE initials = 'YHLDD'")
+
+
 class Game:
     def __init__(self):
+        clean_local_records()
         self.screen = turtle.Screen()
         self.screen.setup(600, 570)
         self.screen.title("거북이 할리갈리")
@@ -283,7 +302,7 @@ class Game:
             p.end_fill()
             p.penup()
 
-    def online_ranking(self):
+    def online_ranking(self, start_if_missing=False):
         if PUBLIC_RANKING_URL:
             return sync_scores(PUBLIC_RANKING_URL)
         if self.server_url:
@@ -291,7 +310,23 @@ class Game:
                 return sync_scores(self.server_url)
             except (OSError, ValueError, KeyError):
                 self.server_url = ""
-        url = find_lan_server()
+        try:
+            url = find_lan_server()
+        except ConnectionError:
+            if not start_if_missing:
+                raise
+            server = leaderboard_server(8765)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind(("", DISCOVERY_PORT))
+            except OSError:
+                sock.close()
+                server.server_close()
+                raise
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=announce_server, args=(server.server_port, sock),
+                             daemon=True).start()
+            url = f"http://127.0.0.1:{server.server_port}"
         rows = sync_scores(url)
         self.server_url = url
         SERVER_FILE.write_text(url)
@@ -300,7 +335,7 @@ class Game:
     def show_ranking(self):
         parent = self.screen.getcanvas().winfo_toplevel()
         try:
-            rows = self.online_ranking()
+            rows = self.online_ranking(start_if_missing=True)
         except (OSError, ValueError, KeyError, sqlite3.Error):
             messagebox.showinfo("RANKING · 전체 플레이 기록 TOP 20",
                                 "서버에 연결할 수 없습니다. 잠시 후 다시 눌러 주세요.", parent=parent)
@@ -313,13 +348,13 @@ class Game:
         messagebox.showinfo(
             "거북이 할리갈리 · 게임 설명",
             "제한시간 1분동안 같은 색 거북이 5마리를 최대한 빨리 많이 찾으세요.\n\n"
-            "카드는 2초마다 남 → 서 → 북 → 동 순서로 한 장씩 열립니다. "
+            "카드는 1.5초마다 남 → 서 → 북 → 동 순서로 한 장씩 열립니다. "
             "현재 보이는 카드에서 같은색의 거북이 합이 5마리이면 종을 누르세요.\n"
             "예: 빨강 거북이 2마리 카드와 빨강 거북이 3마리카드면 정답입니다.\n\n"
             "직전 카드가 오픈된 후 종을 누르기까지의 시간\n"
             "0.5초 이하    PERFECT · 5점\n"
             "0.5초 초과 ~ 1초 이하    GREAT · 3점\n"
-            "1초 초과 ~ 2초 이하    GOOD · 1점\n\n"
+            "1초 초과 ~ 1.5초 이하    GOOD · 1점\n\n"
             "정답이면 제한시간이 10초 증가하고 오픈된 카드가 리셋됩니다. "
             "오답이면 BAD가 표시되고 제한시간이 3초 감소됩니다.\n"
             "제한시간이 끝나면 이니셜 3자로 점수를 기록할 수 있습니다.\n"
@@ -332,7 +367,7 @@ class Game:
     def start(self):
         self.round = Round(time.monotonic())
         self.mode = "play"
-        self.note = "2초마다 남 → 서 → 북 → 동 순서로 한 장씩 공개됩니다."
+        self.note = "1.5초마다 남 → 서 → 북 → 동 순서로 한 장씩 공개됩니다."
         self.last_status = None
         self.draw_board()
         self.tick()
